@@ -451,6 +451,40 @@
         }
     };
 
+    // -------- 串行队列与实时更新
+
+    let chain = Promise.resolve();
+    const enqueue = (root) => {
+        chain = chain.then(() => markBlocked(root)).catch((e) => console.warn('[markblocked]', e));
+    };
+
+    const startLiveUpdateObserver = () => {
+        const target = (mw.util.$content && mw.util.$content[0]) || document.getElementById('mw-content-text');
+        if (!target || typeof MutationObserver === 'undefined') return;
+        const observer = new MutationObserver((records) => {
+            if (document.hidden) return; // 后台标签页不空转
+            const added = [];
+            let replaced = false;
+            records.forEach((record) => {
+                record.addedNodes.forEach((node) => {
+                    if (node.nodeType !== 1) return;
+                    // 跳过本工具自己插入的提示框，避免自触发
+                    if (node.classList && node.classList.contains('user-blocked-tipbox')) return;
+                    added.push(node);
+                });
+                if (record.removedNodes.length) replaced = true;
+            });
+            // 整段列表被重绘时全量重扫
+            if (replaced) {
+                enqueue();
+                return;
+            }
+            // 实时更新插入的新节点只扫新增部分
+            added.forEach((node) => enqueue(node));
+        });
+        observer.observe(target, { childList: true, subtree: true });
+    };
+
     // Start on some pages
     switch (mw.config.get('wgAction')) {
     case 'edit':
@@ -467,13 +501,15 @@
                 const portletLink = mw.util.addPortletLink('p-cactions', '', 'XX', 'ca-showblocks');
                 $(portletLink).click((e) => {
                     e.preventDefault();
-                    markBlocked();
+                    enqueue();
                 });
-            } else {
-                mw.hook('wikipage.content').add((e) => {
-                    if (e.attr('id') === 'mw-content-text') markBlocked();
-                });
+                return;
             }
+            mw.hook('wikipage.content').add((e) => {
+                enqueue(e && e[0] instanceof Element ? e[0] : undefined);
+            });
+            enqueue();
+            startLiveUpdateObserver();
         });
     }
 })(jQuery, mediaWiki);
