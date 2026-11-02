@@ -2,6 +2,7 @@
  * 取自[[zhwp:MediaWiki:Gadget-markblocked.js]]，oldid=67626938。
  * 已萌百化
  * Fixed with ♥ by User:Leranjun
+ * 2026-11 重构：请求层对齐 GHIA usergroup，支持 zh/commons 双向全站封禁与实时更新重扫
  */
 (function ($, mw) {
     'use strict';
