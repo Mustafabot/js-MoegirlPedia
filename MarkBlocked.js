@@ -267,7 +267,9 @@
     // -------- 站点上下文（仅主站 / 共享站互读，其它主机不跨站）
 
     const getSiteContext = () => {
-        const host = mw.config.get('wgServerName') || '';
+        // 用 location.hostname 而不是 mw.config.get('wgServerName')：后者在本站导出情况不确定，
+        // 一旦取不到会让整段跨站逻辑静默失效（表现为对站封禁永远标不出来）
+        const host = location.hostname || mw.config.get('wgServerName') || '';
         let localKey = null;
         let remoteKey = null;
         if (/^(zh|mzh)/.test(host)) {
