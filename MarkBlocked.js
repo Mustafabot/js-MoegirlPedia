@@ -294,7 +294,7 @@
         if (cached && Date.now() - cached.ts <= CACHE_TTL) return cached.data;
         try {
             const apiUrl = window.mbCrossWikiApi || API_URLS[siteKey];
-            const data = await getForeignApi(apiUrl).get({
+            const data = await getForeignApi(apiUrl).post({
                 action: 'query',
                 meta: 'userinfo',
                 uiprop: 'rights',
@@ -371,7 +371,9 @@
                 let params = baseParams;
                 for (;;) {
                     const requestParams = isLocal ? params : Object.assign({}, params, { format: 'json' });
-                    const data = await api.get(requestParams);
+                    // 用 POST：apihighlimits 账号一批可到 500 个用户名，中文名字经百分号编码后
+                    // 拼进 GET 查询串会超长（414），POST 把参数放进请求体不受 URL 长度限制
+                    const data = await api.post(requestParams);
                     const blocks = data && data.query && data.query.blocks;
                     if (Array.isArray(blocks)) {
                         blocks.forEach((block) => {
