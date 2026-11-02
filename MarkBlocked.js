@@ -9,6 +9,10 @@
     // 已处理过的链接，避免重复扫描时 tooltip 叠加
     const PROCESSED_LINKS = new WeakSet();
 
+    // 封禁数据本地缓存（两站各自一份，30 分钟过期）
+    const CACHE_KEY = 'markBlockedCache:2';
+    const CACHE_TTL = 30 * 60 * 1000;
+
     // --------AUX functions
 
     // 避免标签爆炸（mw.hook导致重复添加样式表）
@@ -197,38 +201,134 @@
         }
     };
 
-    // -------- 旧版请求：$.post 并发取封禁列表（Task 2 替换为 queryBlocks）
+    // -------- 缓存
 
-    const fetchBlockList = (usernames) => new Promise((resolve) => {
-        const blocks = [];
-        const batches = [];
-        for (let i = 0; i < usernames.length; i += 50) {
-            batches.push(usernames.slice(i, i + 50));
-        }
-        let pending = batches.length;
-        if (!pending) {
-            resolve(blocks);
-            return;
-        }
-        batches.forEach((batch) => {
-            $.post(
-                mw.util.wikiScript('api') + '?format=json&action=query', {
-                    list: 'blocks',
-                    bklimit: 100,
-                    bkusers: batch.join('|'),
-                    bkprop: 'user|by|timestamp|expiry|reason|restrictions'
-                    // no need for 'id|flags'
-                },
-                (resp) => {
-                    if (resp && resp.query && Array.isArray(resp.query.blocks)) {
-                        resp.query.blocks.forEach((block) => blocks.push(block));
-                    }
+    const readCache = () => {
+        try {
+            const raw = localStorage.getItem(CACHE_KEY);
+            if (!raw) return {};
+            const cache = JSON.parse(raw);
+            if (!cache || typeof cache !== 'object') return {};
+            const now = Date.now();
+            Object.keys(cache).forEach((key) => {
+                const entries = cache[key];
+                if (!entries || typeof entries !== 'object') {
+                    delete cache[key];
+                    return;
                 }
-            ).always(() => {
-                if (--pending === 0) resolve(blocks);
+                Object.keys(entries).forEach((username) => {
+                    const entry = entries[username];
+                    if (!entry || typeof entry.ts !== 'number' || now - entry.ts > CACHE_TTL) {
+                        delete entries[username];
+                    }
+                });
             });
+            return cache;
+        } catch (e) {
+            return {}; // 无 localStorage / JSON 损坏时静默跳过
+        }
+    };
+
+    const writeCache = (cache) => {
+        try {
+            const now = Date.now();
+            Object.keys(cache).forEach((key) => {
+                const entries = cache[key];
+                Object.keys(entries).forEach((username) => {
+                    const entry = entries[username];
+                    if (!entry || now - entry.ts > CACHE_TTL) {
+                        delete entries[username];
+                        return;
+                    }
+                    // 剔除已到期的封禁，避免解封/到期用户长期保持划线
+                    const expiry = entry.block && entry.block.expiry;
+                    if (typeof expiry === 'string' && !/^in/.test(expiry) && parseTS(expiry) <= now) {
+                        delete entries[username];
+                    }
+                });
+            });
+            localStorage.setItem(CACHE_KEY, JSON.stringify(cache));
+        } catch (e) {
+            // 隐私模式 / 配额不足时静默跳过
+        }
+    };
+
+    // -------- 查询封禁（缓存 + 自适应分批 + continuation + 失败降级）
+
+    const queryBlocks = async (siteKey, usernames) => {
+        const result = new Map();
+        if (!usernames || usernames.length === 0) return result;
+
+        const cacheKey = siteKey ?? 'local';
+        const cache = readCache();
+        const siteCache = cache[cacheKey] || (cache[cacheKey] = {});
+        const pending = [];
+        const now = Date.now();
+
+        usernames.forEach((username) => {
+            const entry = siteCache[username];
+            if (entry && now - entry.ts <= CACHE_TTL) {
+                result.set(username, entry.block || null);
+            } else {
+                pending.push(username);
+            }
         });
-    });
+        if (pending.length === 0) return result;
+
+        let batchSize = 50;
+        try {
+            batchSize = (await mw.user.getRights()).includes('apihighlimits') ? 500 : 50;
+        } catch (e) {
+            batchSize = 50;
+        }
+        const api = new mw.Api();
+        const assertuser = mw.config.get('wgUserName');
+
+        for (let i = 0; i < pending.length; i += batchSize) {
+            const batch = pending.slice(i, i + batchSize);
+            const found = new Set();
+            const baseParams = {
+                action: 'query',
+                list: 'blocks',
+                bklimit: 'max',
+                bkusers: batch.join('|'),
+                bkprop: 'id|user|by|timestamp|expiry|reason|flags|restrictions',
+                formatversion: 2
+            };
+            if (assertuser) baseParams.assertuser = assertuser;
+            let failed = false;
+            try {
+                let params = baseParams;
+                for (;;) {
+                    const data = await api.get(params);
+                    const blocks = data && data.query && data.query.blocks;
+                    if (Array.isArray(blocks)) {
+                        blocks.forEach((block) => {
+                            if (!block || typeof block.user !== 'string') return;
+                            found.add(block.user);
+                            result.set(block.user, block);
+                            siteCache[block.user] = { ts: Date.now(), block: block };
+                        });
+                    }
+                    if (!data || !data.continue) break;
+                    params = Object.assign({}, baseParams, data.continue);
+                }
+            } catch (e) {
+                failed = true;
+                console.warn('[markblocked] 查询失败', siteKey, e);
+            }
+            // 响应里没有的用户记为负缓存，避免下次重复请求；请求失败时不做负缓存，便于下次重试
+            if (failed) continue;
+            batch.forEach((username) => {
+                if (found.has(username) || result.has(username)) return;
+                result.set(username, null);
+                siteCache[username] = { ts: Date.now(), block: null };
+            });
+        }
+
+        writeCache(cache);
+        return result;
+    };
 
     // -------- 主流程
 
@@ -247,10 +347,10 @@
         setCSS('a.user-link {opacity:' + (window.mbLoadingOpacity || 0.85) + '}', 'markBlockedStyle-2', 'add');
 
         try {
-            const blocks = await fetchBlockList(usernames);
-            blocks.forEach((block) => {
-                const links = userLinks.get(block.user);
-                if (!links) return;
+            const blocks = await queryBlocks(null, usernames);
+            userLinks.forEach((links, username) => {
+                const block = blocks.get(username);
+                if (!block) return;
                 const className = resolveBlockClass(block);
                 const tip = buildTip(block);
                 links.forEach((link) => applyBlockMark(link, className, tip));
@@ -272,7 +372,7 @@
         }
         // Otherwise continue with default
     default: // 'history', 'purge'
-        $.when($.ready, mw.loader.using('mediawiki.util')).then(() => {
+        $.when($.ready, mw.loader.using(['mediawiki.util', 'mediawiki.user', 'mediawiki.api'])).then(() => {
             if (window.mbNoAutoStart) {
                 const portletLink = mw.util.addPortletLink('p-cactions', '', 'XX', 'ca-showblocks');
                 $(portletLink).click((e) => {
