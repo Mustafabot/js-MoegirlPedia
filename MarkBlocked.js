@@ -13,6 +13,16 @@
     const CACHE_KEY = 'markBlockedCache:2';
     const CACHE_TTL = 30 * 60 * 1000;
 
+    // 主站 / 共享站 API 与站点标签
+    const API_URLS = {
+        zh: 'https://zh.moegirl.org.cn/api.php',
+        commons: 'https://commons.moegirl.org.cn/api.php'
+    };
+    const SITE_LABELS = {
+        zh: '主站',
+        commons: '共享站'
+    };
+
     // --------AUX functions
 
     // 避免标签爆炸（mw.hook导致重复添加样式表）
@@ -253,6 +263,56 @@
         }
     };
 
+    // -------- 站点上下文（仅主站 / 共享站互读，其它主机不跨站）
+
+    const getSiteContext = () => {
+        const host = mw.config.get('wgServerName') || '';
+        let localKey = null;
+        let remoteKey = null;
+        if (/^(zh|mzh)/.test(host)) {
+            localKey = 'zh';
+            remoteKey = 'commons';
+        } else if (/^commons/.test(host)) {
+            localKey = 'commons';
+            remoteKey = 'zh';
+        }
+        if (window.mbCrossWiki === false) remoteKey = null;
+        return { localKey: localKey, remoteKey: remoteKey };
+    };
+
+    const foreignApis = {};
+    const getForeignApi = (apiUrl) => {
+        // mw.ForeignApi 非匿名模式会自动带凭据与 origin=location.origin
+        foreignApis[apiUrl] = foreignApis[apiUrl] || new mw.ForeignApi(apiUrl, { anonymous: false });
+        return foreignApis[apiUrl];
+    };
+
+    const remoteSessions = {};
+    const getRemoteSession = async (siteKey) => {
+        const cached = remoteSessions[siteKey];
+        if (cached && Date.now() - cached.ts <= CACHE_TTL) return cached.data;
+        try {
+            const apiUrl = window.mbCrossWikiApi || API_URLS[siteKey];
+            const data = await getForeignApi(apiUrl).get({
+                action: 'query',
+                meta: 'userinfo',
+                uiprop: 'rights',
+                format: 'json'
+            });
+            const userinfo = (data && data.query && data.query.userinfo) || {};
+            const rights = Array.isArray(userinfo.rights) ? userinfo.rights : [];
+            const session = {
+                anon: userinfo.anon === true,
+                apihighlimits: rights.includes('apihighlimits')
+            };
+            remoteSessions[siteKey] = { ts: Date.now(), data: session };
+            return session;
+        } catch (e) {
+            console.warn('[markblocked] 对站会话探测失败', siteKey, e);
+            return { anon: true, apihighlimits: false }; // 探测失败回落 50
+        }
+    };
+
     // -------- 查询封禁（缓存 + 自适应分批 + continuation + 失败降级）
 
     const queryBlocks = async (siteKey, usernames) => {
@@ -275,14 +335,23 @@
         });
         if (pending.length === 0) return result;
 
+        const site = getSiteContext();
+        const isLocal = siteKey === site.localKey;
+        let api;
         let batchSize = 50;
-        try {
-            batchSize = (await mw.user.getRights()).includes('apihighlimits') ? 500 : 50;
-        } catch (e) {
-            batchSize = 50;
+        if (isLocal) {
+            try {
+                batchSize = (await mw.user.getRights()).includes('apihighlimits') ? 500 : 50;
+            } catch (e) {
+                batchSize = 50;
+            }
+            api = new mw.Api();
+        } else {
+            const session = await getRemoteSession(siteKey);
+            batchSize = session.apihighlimits ? 500 : 50;
+            api = getForeignApi(window.mbCrossWikiApi || API_URLS[siteKey]);
         }
-        const api = new mw.Api();
-        const assertuser = mw.config.get('wgUserName');
+        const assertuser = isLocal ? mw.config.get('wgUserName') : null;
 
         for (let i = 0; i < pending.length; i += batchSize) {
             const batch = pending.slice(i, i + batchSize);
@@ -300,7 +369,8 @@
             try {
                 let params = baseParams;
                 for (;;) {
-                    const data = await api.get(params);
+                    const requestParams = isLocal ? params : Object.assign({}, params, { format: 'json' });
+                    const data = await api.get(requestParams);
                     const blocks = data && data.query && data.query.blocks;
                     if (Array.isArray(blocks)) {
                         blocks.forEach((block) => {
@@ -344,16 +414,36 @@
         if (userLinks.size === 0) return;
 
         const usernames = Array.from(userLinks.keys());
+        const { localKey, remoteKey } = getSiteContext();
+        const apply = (block, links, siteLabel) => {
+            const className = resolveBlockClass(block);
+            const tip = buildTip(block, siteLabel);
+            links.forEach((link) => applyBlockMark(link, className, tip));
+        };
+
         setCSS('a.user-link {opacity:' + (window.mbLoadingOpacity || 0.85) + '}', 'markBlockedStyle-2', 'add');
 
         try {
-            const blocks = await queryBlocks(null, usernames);
+            const local = await queryBlocks(localKey, usernames);
+            let remote = new Map();
+            if (remoteKey) {
+                try {
+                    remote = await queryBlocks(remoteKey, usernames);
+                } catch (e) {
+                    console.warn('[markblocked] 对站查询失败', e);
+                }
+            }
             userLinks.forEach((links, username) => {
-                const block = blocks.get(username);
-                if (!block) return;
-                const className = resolveBlockClass(block);
-                const tip = buildTip(block);
-                links.forEach((link) => applyBlockMark(link, className, tip));
+                // 两站都有记录时以本站为准，不重复 addClass、不追加第二次 tooltip
+                const localBlock = local.get(username);
+                if (localBlock) {
+                    apply(localBlock, links);
+                    return;
+                }
+                // 对站只采信全站封禁（部分封禁不同步）
+                const remoteBlock = remote.get(username);
+                if (!remoteBlock || remoteBlock.partial === true) return;
+                apply(remoteBlock, links, SITE_LABELS[remoteKey]);
             });
         } finally {
             setCSS('', 'markBlockedStyle-2', 'remove');
@@ -372,7 +462,7 @@
         }
         // Otherwise continue with default
     default: // 'history', 'purge'
-        $.when($.ready, mw.loader.using(['mediawiki.util', 'mediawiki.user', 'mediawiki.api'])).then(() => {
+        $.when($.ready, mw.loader.using(['mediawiki.util', 'mediawiki.user', 'mediawiki.api', 'mediawiki.ForeignApi'])).then(() => {
             if (window.mbNoAutoStart) {
                 const portletLink = mw.util.addPortletLink('p-cactions', '', 'XX', 'ca-showblocks');
                 $(portletLink).click((e) => {
