@@ -4,6 +4,31 @@
 		const variant = mw.config.get('wgUserVariant') || mw.config.get('wgUserLanguage') || 'zh-hans';
 		return TRAD_VARIANTS.includes(variant) ? 'zh-hant' : 'zh-hans';
 	};
+	const STYLE = `
+.tools-redirect_methods > .tools-redirect_link {
+	margin: 0 2px;
+}
+.tools-redirect_methods > .tools-redirect_link::before,
+.tools-redirect_methods > .tools-redirect_link::after {
+	content: none !important;
+}
+.dialog-redirect {
+	max-height: 65vh;
+	overflow-y: auto;
+}
+.dialog-redirect a {
+	color: #0645ad;
+}
+.dialog-redirect a:visited {
+	color: #0b0080;
+}
+.dialog-redirect a.new {
+	color: #c20;
+}
+.dialog-redirect a.new:visited {
+	color: #a55858;
+}
+`;
 	
 	var nsNumber = mw.config.get('wgNamespaceNumber'),
 		origPageName = mw.config.get('wgPageName'),
@@ -115,12 +140,11 @@
 		msg: null,
 		tabselem: null,
 		tagselem: null,
-		variants: ['zh-hans', 'zh-hant', 'zh-cn', 'zh-hk', 'zh-mo', 'zh-sg', 'zh-tw'],
 		init: function () {
 			if (!this.msg) {
 				return;
 			} // not setup correctly
-			mw.util.addCSS('.tools-redirect_methods-link + .tools-redirect_methods-link { margin-left: 0.4em; }');
+			mw.util.addCSS(STYLE);
 			var self = this,
 				btn = $(mw.util.addPortletLink('p-views', '#', this.msg.btntitle, 'ca-redirect', this.msg.btndesc, null, '#ca-watch')).addClass('collapsible').css('cursor', 'pointer');
 			btn.click(function (evt) {
@@ -356,11 +380,15 @@
 			}
 
 			if ($container.length === 0) {
-				$container = $('<span class="tools-redirect_methods">').appendTo($parent);
+				$container = $('<span class="tools-redirect_methods">');
+				$parent.append(' (', $container, ')');
 			}
 
 			$.each(methods, function (idx, method) {
 				if (!methodExist(method)) {
+					if ($container.children('.tools-redirect_link').length > 0) {
+						$container.append(' | ');
+					}
 					self.buildLink(method).appendTo($container);
 				}
 			});
@@ -496,67 +524,9 @@
 			return deferObj.promise();
 		},
 		findVariants: function (pagename, titles) {
-			var self = this,
-				suffixReg = /^.+?( \(.+?\))$/,
-				retTitles = [],
-				deferreds = [],
-				simpAndTrad = {'zh-hans': true, 'zh-hant': true};
-			$.each(this.variants, function (_, variant) {
-				deferreds.push(
-					$.ajax(
-						self.buildQuery({
-							action: 'parse',
-							text: pagename,
-							prop: 'text',
-							variant: variant,
-						})
-					).then(function (data) {
-						if (!data || !data.parse || !data.parse.text || typeof data.parse.text['*'] !== 'string') {
-							return null;
-						}
-						var title = $('<div>').html(data.parse.text['*']).text().replace(/^\s+|\s+$/g, '');
-						if (!title) {
-							return null;
-						}
-						title = fixNamespace(title);
-						if (variant in simpAndTrad) {
-							mw.toolsRedirect.setRedirectTextSuffix(title, '\n{{簡繁重定向}}', SUFFIX_APPEND);
-						}
-						return title;
-					}, function () {
-						return null;
-					})
-				);
-			});
-			return $.when.apply($, deferreds).then(function () {
-				var suffixes = [];
-				$.each(arguments, function (_, title) {
-					if (!title) {
-						return;
-					}
-					var suffix = suffixReg.exec(title);
-					suffix = suffix && suffix.length === 2 ? suffix[1] : '';
-					if (retTitles.indexOf(title) === -1) {
-						retTitles.push(title);
-					}
-					if (suffixes.indexOf(suffix) === -1) {
-						suffixes.push(suffix);
-					}
-				});
-				// append suffixes, for example " (济南市)" to "市中区 (济南市)"
-				$.each(suffixes, function (_, suffix) {
-					$.each(titles, function (_, title) {
-						title = fixNamespace(title);
-						if (!suffixReg.test(title)) {
-							title += suffix;
-						}
-						if (retTitles.indexOf(title) === -1) {
-							retTitles.push(title);
-						}
-					});
-				});
-				return self.findNotExists(retTitles);
-			});
+			return this.findNotExists($.map(titles, function (title) {
+				return fixNamespace(title);
+			}));
 		},
 
 		findNotExists: function (titles) {
