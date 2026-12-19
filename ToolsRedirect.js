@@ -115,6 +115,7 @@
 		msg: null,
 		tabselem: null,
 		tagselem: null,
+		variants: ['zh-hans', 'zh-hant', 'zh-cn', 'zh-hk', 'zh-mo', 'zh-sg', 'zh-tw'],
 		init: function () {
 			if (!this.msg) {
 				return;
@@ -355,15 +356,11 @@
 			}
 
 			if ($container.length === 0) {
-				$container = $('<span class="tools-redirect_methods">');
-				$parent.append(' (', $container, ')');
+				$container = $('<span class="tools-redirect_methods">').appendTo($parent);
 			}
 
 			$.each(methods, function (idx, method) {
 				if (!methodExist(method)) {
-					if ($container.children('.tools-redirect_link').length > 0) {
-						$container.append(' | ');
-					}
 					self.buildLink(method).appendTo($container);
 				}
 			});
@@ -499,15 +496,78 @@
 			return deferObj.promise();
 		},
 		findVariants: function (pagename, titles) {
-			return this.findNotExists($.map(titles, function (title) {
-				return fixNamespace(title);
-			}));
+			var self = this,
+				suffixReg = /^.+?( \(.+?\))$/,
+				retTitles = [],
+				deferreds = [],
+				simpAndTrad = {'zh-hans': true, 'zh-hant': true};
+			$.each(this.variants, function (_, variant) {
+				deferreds.push(
+					$.ajax(
+						self.buildQuery({
+							action: 'parse',
+							text: pagename,
+							prop: 'text',
+							variant: variant,
+						})
+					).then(function (data) {
+						if (!data || !data.parse || !data.parse.text || typeof data.parse.text['*'] !== 'string') {
+							return null;
+						}
+						var title = $('<div>').html(data.parse.text['*']).text().replace(/^\s+|\s+$/g, '');
+						if (!title) {
+							return null;
+						}
+						title = fixNamespace(title);
+						if (variant in simpAndTrad) {
+							mw.toolsRedirect.setRedirectTextSuffix(title, '\n{{簡繁重定向}}', SUFFIX_APPEND);
+						}
+						return title;
+					}, function () {
+						return null;
+					})
+				);
+			});
+			return $.when.apply($, deferreds).then(function () {
+				var suffixes = [];
+				$.each(arguments, function (_, title) {
+					if (!title) {
+						return;
+					}
+					var suffix = suffixReg.exec(title);
+					suffix = suffix && suffix.length === 2 ? suffix[1] : '';
+					if (retTitles.indexOf(title) === -1) {
+						retTitles.push(title);
+					}
+					if (suffixes.indexOf(suffix) === -1) {
+						suffixes.push(suffix);
+					}
+				});
+				// append suffixes, for example " (济南市)" to "市中区 (济南市)"
+				$.each(suffixes, function (_, suffix) {
+					$.each(titles, function (_, title) {
+						title = fixNamespace(title);
+						if (!suffixReg.test(title)) {
+							title += suffix;
+						}
+						if (retTitles.indexOf(title) === -1) {
+							retTitles.push(title);
+						}
+					});
+				});
+				return self.findNotExists(retTitles);
+			});
 		},
 
 		findNotExists: function (titles) {
 			var self = this,
 				excludes = ['用字模式'];
-			titles = $.uniqueSort(titles);
+			titles = titles.filter(function (title, idx, arr) {
+				return title && arr.indexOf(title) === idx;
+			});
+			if (!titles.length) {
+				return $.Deferred().resolve([]).promise();
+			}
 			return $.ajax(
 				self.buildQuery({
 					action: 'query',
@@ -516,6 +576,9 @@
 				})
 			).then(function (data) {
 				var result = [];
+				if (!data || !data.query || !data.query.pages) {
+					return result;
+				}
 				$.each(data.query.pages, function (pageid, page) {
 					var title = page.title;
 					if (pageid < 0 && excludes.indexOf(title) === -1) {
@@ -694,12 +757,11 @@
 	};
 	$(function () {
 		_TR.msg = MSG[detectVariant()];
-		// Vector 2022 皮肤不默认加载 mediawiki.util，需手动加载
-		var loadModules = mw.loader.using || mw.loader.load;
-		loadModules('mediawiki.util').then(function () {
+		// Vector 2022 皮肤不默认加载 mediawiki.util；弹窗与页签依赖 jQuery UI
+		mw.loader.using(['mediawiki.util', 'jquery.ui']).then(function () {
 			_TR.init();
 		}, function () {
-			mw.log.error('[ToolsRedirect] 无法加载 mediawiki.util 模块');
+			mw.log.error('[ToolsRedirect] 无法加载 mediawiki.util / jquery.ui 模块');
 		});
 	});
 })(jQuery);
